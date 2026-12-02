@@ -61,10 +61,15 @@ button { color: inherit; }
 .canvas.connecting { cursor: crosshair; }
 .canvas.panning { cursor: grabbing; }
 .canvas.drawing { cursor: crosshair; }
+.canvas.cutting { cursor: crosshair; }
 .scene { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; will-change: transform; }
 .links { position: absolute; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; overflow: visible; }
 .links line { stroke: #abb5af; stroke-width: 2; stroke-linecap: round; }
+.links line.cut { stroke: #ef6f87; stroke-width: 3; }
 .links marker path { fill: #939f99; }
+/* Čára řezu leží nad uzly, ale nesmí chytat pointer eventy. */
+.cut-layer { position: absolute; z-index: 4; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; overflow: visible; }
+.cut-layer polyline { fill: none; stroke: #ef6f87; stroke-width: 2; stroke-dasharray: 6 5; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 3px #ef6f8766); }
 /* Výchozí hodnoty odpovídají tieru 3. JS je přepíše z tabulky TIER_METRICS,
    takže tabulka v page.tsx je jediný zdroj pravdy; tady jsou jen pro SSR
    a pro případ, že by inline styly chyběly. */
@@ -181,6 +186,7 @@ html[data-theme="dark"] .tool.danger:hover:not(:disabled) { color: #ff93a2; back
 html[data-theme="dark"] .canvas { background: #101512; }
 html[data-theme="dark"] .grid { opacity: .52; background-image: radial-gradient(#46514b 1px, transparent 1px); }
 html[data-theme="dark"] .links line { stroke: #68766f; }
+html[data-theme="dark"] .links line.cut { stroke: #ff8aa0; }
 html[data-theme="dark"] .links marker path { fill: #7c8a83; }
 html[data-theme="dark"] .node { color: #eef4f0; background: #1b231f; border-color: color-mix(in srgb, var(--node-color) 55%, #2d3732); box-shadow: 0 8px 24px #0005, inset 4px 0 0 var(--node-color); }
 html[data-theme="dark"] .node:hover { box-shadow: 0 10px 28px #0007, inset 4px 0 0 var(--node-color); }

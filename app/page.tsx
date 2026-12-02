@@ -18,6 +18,12 @@ type Node = { id: string; text: string; x: number; y: number; color: string; tie
 type Link = { id: string; from: string; to: string };
 type Zone = { id: string; title: string; x: number; y: number; w: number; h: number; color: string };
 type Viewport = { x: number; y: number; zoom: number };
+type Point = { x: number; y: number };
+type UndoEntry =
+  | { kind: "cut"; planId: string; links: Link[] }
+  | { kind: "delete-node"; planId: string; node: Node; nodeIndex: number; links: Link[] }
+  | { kind: "delete-zone"; planId: string; zone: Zone; zoneIndex: number };
+const UNDO_LIMIT = 30;
 type Plan = { id: string; name: string; nodes: Node[]; links: Link[]; zones: Zone[]; updatedAt: number; viewport: Viewport };
 type BackupFile = { app: "mindmap"; version: 1; exportedAt: string; plans: Plan[] };
 type SyncState = "loading" | "pending" | "saving" | "saved" | "error" | "locked";
@@ -142,6 +148,93 @@ function nodeWidth(node: Node): number {
 
 function nodeHeight(node: Node): number {
   return metricsOf(node).minHeight;
+}
+
+/* ------------------------------------------------------------------ nůž */
+
+/**
+ * Alt + tažení řeže hrany stejně jako v Blueprintech. Gesto je polyline,
+ * takže se dá linka obloukem vyhnout jiným hranám. Hrana se pozná podle
+ * vzdálenosti od čáry, ne jen přesným průsečíkem — trefit se na pixel myší
+ * nejde a bez tolerance by to působilo rozbitě.
+ */
+const CUT_HIT_TOLERANCE_PX = 7;
+const CUT_MIN_LENGTH_PX = 10;
+const CUT_SAMPLE_PX = 3;
+
+function cross(a: Point, b: Point, c: Point) {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+function segmentsIntersect(a: Point, b: Point, c: Point, d: Point) {
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+    ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+function pointSegmentDistance(p: Point, a: Point, b: Point) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lengthSq = dx * dx + dy * dy;
+  const t = lengthSq === 0
+    ? 0
+    : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSq));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function segmentDistance(a: Point, b: Point, c: Point, d: Point) {
+  if (segmentsIntersect(a, b, c, d)) return 0;
+  return Math.min(
+    pointSegmentDistance(a, c, d),
+    pointSegmentDistance(b, c, d),
+    pointSegmentDistance(c, a, b),
+    pointSegmentDistance(d, a, b),
+  );
+}
+
+function segmentIntersectionPoint(a: Point, b: Point, c: Point, d: Point): Point | null {
+  const r = { x: b.x - a.x, y: b.y - a.y };
+  const s = { x: d.x - c.x, y: d.y - c.y };
+  const denom = r.x * s.y - r.y * s.x;
+  if (Math.abs(denom) < 1e-9) return null;
+  const t = ((c.x - a.x) * s.y - (c.y - a.y) * s.x) / denom;
+  const u = ((c.x - a.x) * r.y - (c.y - a.y) * r.x) / denom;
+  if (t < 0 || t > 1 || u < 0 || u > 1) return null;
+  return { x: a.x + t * r.x, y: a.y + t * r.y };
+}
+
+function pointInsideNode(point: Point, node: Node) {
+  return point.x >= node.x && point.x <= node.x + nodeWidth(node) &&
+    point.y >= node.y && point.y <= node.y + nodeHeight(node);
+}
+
+/**
+ * Hrana se nekrájí, když průsečík leží uvnitř uzlu. Linky jdou geometricky
+ * ze středu do středu, ale uzly jsou nad nimi neprůhledné — uživatel by
+ * mazal hranu, kterou vůbec nevidí.
+ */
+function cutCrossesLink(a: Point, b: Point, link: Link, nodes: Map<string, Node>, tolerance: number) {
+  const from = nodes.get(link.from);
+  const to = nodes.get(link.to);
+  if (!from || !to) return false;
+
+  const start = { x: from.x + nodeWidth(from) / 2, y: from.y + nodeHeight(from) / 2 };
+  const end = { x: to.x + nodeWidth(to) / 2, y: to.y + nodeHeight(to) / 2 };
+  if (segmentDistance(a, b, start, end) > tolerance) return false;
+
+  const intersection = segmentIntersectionPoint(a, b, start, end);
+  if (intersection && (pointInsideNode(intersection, from) || pointInsideNode(intersection, to))) return false;
+  return true;
+}
+
+function cutSegmentHits(a: Point, b: Point, links: Link[], nodes: Map<string, Node>, tolerance: number, hits: Set<string>) {
+  for (const link of links) {
+    if (hits.has(link.id)) continue;
+    if (cutCrossesLink(a, b, link, nodes, tolerance)) hits.add(link.id);
+  }
 }
 
 const starterPlan: Plan = {
@@ -399,6 +492,9 @@ export default function Home() {
   const [pendingDelete, setPendingDelete] = useState<Plan | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [cutPath, setCutPath] = useState<Point[] | null>(null);
+  const [cutHits, setCutHits] = useState<Set<string>>(() => new Set());
+  const [altHeld, setAltHeld] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [unlockInput, setUnlockInput] = useState("");
   const [unlockEmail, setUnlockEmail] = useState("");
@@ -418,6 +514,7 @@ export default function Home() {
    * jdou v jedné zátěži, aby šlo kopírovat a vkládat obojí naráz.
    */
   const clipboardRef = useRef<{ nodes: Node[]; zones: Zone[] } | null>(null);
+  const undoRef = useRef<UndoEntry[]>([]);
   const importRef = useRef<HTMLInputElement>(null);
   const interactionRef = useRef<
     | { type: "node"; id: string; startClientX: number; startClientY: number; startNodeX: number; startNodeY: number; zoom: number }
@@ -425,6 +522,7 @@ export default function Home() {
     | { type: "zone"; id: string; startClientX: number; startClientY: number; startZoneX: number; startZoneY: number; zoom: number; carried: Map<string, { x: number; y: number }>; carriedZones: Map<string, { x: number; y: number }> }
     | { type: "zone-resize"; id: string; dir: ResizeDir; startClientX: number; startClientY: number; zone: Zone; zoom: number; childZones: Zone[] }
     | { type: "zone-create"; startWorldX: number; startWorldY: number; zoom: number }
+    | { type: "cut"; points: Point[]; hits: Set<string>; zoom: number }
     | null
   >(null);
 
@@ -457,6 +555,40 @@ export default function Home() {
     if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
   }, []);
+
+  // Alt mění kurzor ještě před začátkem gesta, aby uživatel věděl, že může
+  // řezat. Když okno ztratí fokus, gesto i stav Alt zrušíme — jinak by tam
+  // zůstal viset kurzor nože a rozpracovaná čára.
+  useEffect(() => {
+    function onAltDown(event: KeyboardEvent) {
+      if (event.key === "Alt") setAltHeld(true);
+    }
+    function onAltUp(event: KeyboardEvent) {
+      if (event.key === "Alt") setAltHeld(false);
+    }
+    function onBlur() {
+      setAltHeld(false);
+      if (interactionRef.current?.type === "cut") {
+        interactionRef.current = null;
+        setCutPath(null);
+        setCutHits(new Set());
+      }
+    }
+    window.addEventListener("keydown", onAltDown);
+    window.addEventListener("keyup", onAltUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onAltDown);
+      window.removeEventListener("keyup", onAltUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  // Historie je vázaná na konkrétní plán. Po přepnutí by Ctrl+Z vracel objekty
+  // do jiného plánu, což je horší než žádné undo.
+  useEffect(() => {
+    undoRef.current = [];
+  }, [activeId]);
 
   /* ------------------------------------------------------------ ukladani */
 
@@ -509,6 +641,7 @@ export default function Home() {
     // Cokoliv viselo ve fronte pred prihlasenim, uz neni aktualni: po nalozeni
     // z databaze je pravda tam.
     pendingIdsRef.current = new Set();
+    undoRef.current = [];
     const rows = await listPlans();
     const loaded = rows.map(fromStoredPlan).filter((plan): plan is Plan => plan !== null);
 
@@ -596,6 +729,7 @@ export default function Home() {
 
   const handleLock = useCallback(() => {
     pendingIdsRef.current = new Set();
+    undoRef.current = [];
     if (flushTimerRef.current !== null) {
       window.clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
@@ -618,6 +752,16 @@ export default function Home() {
     ));
     queuePersist(activeId);
   }, [activeId, queuePersist]);
+
+  /**
+   * Undo historie je záměrně command-specific: drží jen smazané objekty, ne
+   * snapshot celého plánu. Undo tak nevrátí posuny uzlů ani přejmenování,
+   * které s danou akcí nesouvisí.
+   */
+  const pushUndo = useCallback((entry: UndoEntry) => {
+    undoRef.current.push(entry);
+    if (undoRef.current.length > UNDO_LIMIT) undoRef.current.shift();
+  }, []);
 
   const nodeMap = useMemo(() => new Map(activePlan.nodes.map((node) => [node.id, node])), [activePlan.nodes]);
 
@@ -804,6 +948,34 @@ export default function Home() {
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
+  /**
+   * Capture fáze na plátně: Alt+drag musí vyhrát i nad uzlem, zónou nebo
+   * hranou. Kdyby se řešil až v bublině, `startDrag` uzlu by dostal přednost
+   * a řešil by se přesun místo řezání.
+   */
+  function startCut(event: React.PointerEvent<HTMLDivElement>) {
+    if (!event.altKey || event.button !== 0) return;
+    if (editingId !== null || editingZoneId !== null) return;
+    if (pendingImport !== null || pendingDelete !== null || !unlocked) return;
+
+    const world = worldFromClient(event.clientX, event.clientY, activePlan.viewport.zoom);
+    if (!world) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const point = { x: world.x, y: world.y };
+    interactionRef.current = {
+      type: "cut",
+      points: [point],
+      hits: new Set(),
+      zoom: activePlan.viewport.zoom,
+    };
+    setCutPath([point]);
+    setCutHits(new Set());
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
   function startPan(event: React.PointerEvent<HTMLDivElement>) {
     if (event.button !== 0 || event.target !== event.currentTarget || connectFrom) return;
 
@@ -841,6 +1013,23 @@ export default function Home() {
       const x = interaction.startX + event.clientX - interaction.startClientX;
       const y = interaction.startY + event.clientY - interaction.startClientY;
       updatePlan((plan) => ({ ...plan, viewport: { ...plan.viewport, x, y } }));
+      return;
+    }
+
+    if (interaction.type === "cut") {
+      const world = worldFromClient(event.clientX, event.clientY, interaction.zoom);
+      if (!world) return;
+      const last = interaction.points[interaction.points.length - 1];
+      // Vzorky po pár pixelech stačí; delší úseky by jen zbytečně hromadily body.
+      if (Math.hypot(world.x - last.x, world.y - last.y) * interaction.zoom < CUT_SAMPLE_PX) return;
+
+      const point = { x: world.x, y: world.y };
+      const hits = new Set(interaction.hits);
+      cutSegmentHits(last, point, activePlan.links, nodeMap, CUT_HIT_TOLERANCE_PX / interaction.zoom, hits);
+      interaction.points.push(point);
+      interaction.hits = hits;
+      setCutPath([...interaction.points]);
+      setCutHits(hits);
       return;
     }
 
@@ -927,7 +1116,46 @@ export default function Home() {
     } : current));
   }
 
+  function finishCut(interaction: { points: Point[]; hits: Set<string>; zoom: number }) {
+    let length = 0;
+    for (let i = 1; i < interaction.points.length; i++) {
+      length += Math.hypot(
+        interaction.points[i].x - interaction.points[i - 1].x,
+        interaction.points[i].y - interaction.points[i - 1].y,
+      );
+    }
+
+    setCutPath(null);
+    setCutHits(new Set());
+
+    // Klik bez tahu nebo čára kratší než pár pixelů nic neřeže.
+    if (length * interaction.zoom < CUT_MIN_LENGTH_PX || interaction.hits.size === 0) return;
+
+    const hits = interaction.hits;
+    const removed = activePlan.links.filter((link) => hits.has(link.id));
+    if (removed.length === 0) return;
+
+    pushUndo({ kind: "cut", planId: activeId, links: removed.map((link) => ({ ...link })) });
+    updatePlan((plan) => ({
+      ...plan,
+      links: plan.links.filter((link) => !hits.has(link.id)),
+    }));
+    showNotice(removed.length === 1
+      ? "Přeříznuta 1 hrana"
+      : removed.length < 5
+        ? `Přeříznuty ${removed.length} hrany`
+        : `Přeříznuto ${removed.length} hran`);
+  }
+
   function finishPointer() {
+    const interaction = interactionRef.current;
+    if (interaction?.type === "cut") {
+      finishCut(interaction);
+      interactionRef.current = null;
+      setIsPanning(false);
+      return;
+    }
+
     if (draftZone) {
       // Omylem kliknutí by vytvořilo zónu 0x0, takže malý obdélník zahodíme.
       if (draftZone.w >= MIN_ZONE_W && draftZone.h >= MIN_ZONE_H) {
@@ -937,6 +1165,20 @@ export default function Home() {
         setSelectedZoneId(zone.id);
         setEditingZoneId(zone.id);
       }
+      setDraftZone(null);
+      setZoneMode(false);
+    }
+    interactionRef.current = null;
+    setIsPanning(false);
+  }
+
+  function cancelPointer() {
+    if (interactionRef.current?.type === "cut") {
+      interactionRef.current = null;
+      setCutPath(null);
+      setCutHits(new Set());
+    }
+    if (draftZone) {
       setDraftZone(null);
       setZoneMode(false);
     }
@@ -955,6 +1197,8 @@ export default function Home() {
 
   function handleWheel(event: React.WheelEvent<HTMLDivElement>) {
     event.preventDefault();
+    // Během řezání drží gesto souřadnice světa; zoom uprostřed by čáru rozhodil.
+    if (interactionRef.current?.type === "cut") return;
     const rect = event.currentTarget.getBoundingClientRect();
     const factor = Math.exp(-event.deltaY * 0.0015);
     zoomAt(event.clientX - rect.left, event.clientY - rect.top, factor);
@@ -1013,6 +1257,9 @@ export default function Home() {
   const deleteSelected = useCallback(() => {
     // Vybraná zóna má přednost před uzlem, jinak by šlo mazat dvě věci najednou.
     if (selectedZoneId) {
+      const zoneIndex = activePlan.zones.findIndex((zone) => zone.id === selectedZoneId);
+      const zone = activePlan.zones[zoneIndex];
+      if (zone) pushUndo({ kind: "delete-zone", planId: activeId, zone, zoneIndex });
       // Uzly uvnitř zůstávají, mizí jen rámeček.
       updatePlan((plan) => ({ ...plan, zones: plan.zones.filter((zone) => zone.id !== selectedZoneId) }));
       setSelectedZoneId(null);
@@ -1020,6 +1267,17 @@ export default function Home() {
       return;
     }
     if (!selectedId) return;
+    const nodeIndex = activePlan.nodes.findIndex((node) => node.id === selectedId);
+    const node = activePlan.nodes[nodeIndex];
+    if (node) {
+      pushUndo({
+        kind: "delete-node",
+        planId: activeId,
+        node: { ...node },
+        nodeIndex,
+        links: activePlan.links.filter((link) => link.from === selectedId || link.to === selectedId),
+      });
+    }
     updatePlan((plan) => ({
       ...plan,
       nodes: plan.nodes.filter((node) => node.id !== selectedId),
@@ -1030,7 +1288,67 @@ export default function Home() {
     // neexistující uzel. Další klik by pak vytvořil hranu s visícím `from`,
     // isValidPlan by ji odmítl a celý plán by se po reloadu zahodil.
     setConnectFrom((current) => (current === selectedId ? null : current));
-  }, [updatePlan, selectedId, selectedZoneId]);
+  }, [updatePlan, pushUndo, activePlan, activeId, selectedId, selectedZoneId]);
+
+  /**
+   * Ctrl+Z. Entry se aplikuje jen na plán, ve kterém vznikl; stack se při
+   * přepnutí plánu čistí, takže by sem jiný plán ani neměl dorazit.
+   */
+  const undoLast = useCallback(() => {
+    const entry = undoRef.current.pop();
+    if (!entry || entry.planId !== activeId) return;
+
+    if (entry.kind === "cut") {
+      const existingIds = new Set(activePlan.links.map((link) => link.id));
+      const existingPairs = new Set(activePlan.links.map((link) => `${link.from}|${link.to}`));
+      const nodeIds = new Set(activePlan.nodes.map((node) => node.id));
+      const restored = entry.links.filter((link) =>
+        !existingIds.has(link.id) && !existingPairs.has(`${link.from}|${link.to}`) &&
+        nodeIds.has(link.from) && nodeIds.has(link.to)
+      );
+      if (restored.length === 0) return;
+      updatePlan((plan) => ({ ...plan, links: [...plan.links, ...restored] }));
+      showNotice(restored.length === 1
+        ? "Vrácena 1 hrana"
+        : restored.length < 5
+          ? `Vráceny ${restored.length} hrany`
+          : `Vráceno ${restored.length} hran`);
+      return;
+    }
+
+    if (entry.kind === "delete-node") {
+      if (activePlan.nodes.some((node) => node.id === entry.node.id)) return;
+      const nodeIds = new Set([...activePlan.nodes.map((node) => node.id), entry.node.id]);
+      const existingIds = new Set(activePlan.links.map((link) => link.id));
+      const existingPairs = new Set(activePlan.links.map((link) => `${link.from}|${link.to}`));
+      const links = entry.links.filter((link) =>
+        !existingIds.has(link.id) && !existingPairs.has(`${link.from}|${link.to}`) &&
+        nodeIds.has(link.from) && nodeIds.has(link.to)
+      );
+      updatePlan((plan) => {
+        const nodes = [...plan.nodes];
+        nodes.splice(Math.min(entry.nodeIndex, nodes.length), 0, entry.node);
+        return { ...plan, nodes, links: [...plan.links, ...links] };
+      });
+      setSelectedId(entry.node.id);
+      setSelectedZoneId(null);
+      setConnectFrom(null);
+      setEditingId(null);
+      showNotice("Vrácen uzel");
+      return;
+    }
+
+    if (activePlan.zones.some((zone) => zone.id === entry.zone.id)) return;
+    updatePlan((plan) => {
+      const zones = [...plan.zones];
+      zones.splice(Math.min(entry.zoneIndex, zones.length), 0, entry.zone);
+      return { ...plan, zones };
+    });
+    setSelectedId(null);
+    setSelectedZoneId(entry.zone.id);
+    setEditingZoneId(null);
+    showNotice("Vrácena zóna");
+  }, [activeId, activePlan, showNotice, updatePlan]);
 
   /**
    * Ctrl+C nad vybraným uzlem nebo zónou. Bez výběru necháme událost
@@ -1102,6 +1420,30 @@ export default function Home() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      // Rozpracované řezání se dá kdykoliv zrušit, aniž by se něco smazalo.
+      if (event.key === "Escape" && interactionRef.current?.type === "cut") {
+        event.preventDefault();
+        interactionRef.current = null;
+        setCutPath(null);
+        setCutHits(new Set());
+        return;
+      }
+
+      // Ctrl/Cmd+Z patří textu, když je fokus v inputu. Jinak vrací poslední
+      // řezání nebo smazaný uzel/zónu.
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "z") {
+        const target = event.target as HTMLElement | null;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+        if (editingId !== null || editingZoneId !== null) return;
+        if (pendingImport !== null || pendingDelete !== null || !unlocked) return;
+        if (undoRef.current.length === 0) return;
+
+        event.preventDefault();
+        if (event.repeat) return;
+        undoLast();
+        return;
+      }
+
       const step = ZOOM_KEY_STEPS[event.code];
 
       // Zoom jde klávesami i během editace, takže ho řešíme dřív než Delete.
@@ -1185,7 +1527,7 @@ export default function Home() {
     // Cleanup je povinný, jinak by při hot reloadu zůstalo několik listenerů
     // a jedno stisknutí Delete by smazalo několik věcí.
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [copySelected, deleteSelected, editingId, editingZoneId, pasteClipboard, pendingImport, pendingDelete, unlocked, selectedId, selectedZoneId, zoomAtPointer]);
+  }, [copySelected, deleteSelected, editingId, editingZoneId, pasteClipboard, pendingImport, pendingDelete, undoLast, unlocked, selectedId, selectedZoneId, zoomAtPointer]);
 
   function changeColor() {
     if (!selectedId) return;
@@ -1257,6 +1599,7 @@ export default function Home() {
     const nextActiveId = mode === "replace" ? next[0].id : next[plans.length].id;
     setPlans(next);
     setActiveId(nextActiveId);
+    undoRef.current = [];
     rememberActivePlan(nextActiveId);
     setSelectedId(null);
     setSelectedZoneId(null);
@@ -1358,13 +1701,14 @@ export default function Home() {
         </header>
 
         <div
-          className={`canvas ${connectFrom ? "connecting" : ""} ${isPanning ? "panning" : ""} ${zoneMode ? "drawing" : ""}`}
+          className={`canvas ${connectFrom ? "connecting" : ""} ${isPanning ? "panning" : ""} ${zoneMode ? "drawing" : ""} ${cutPath !== null || altHeld ? "cutting" : ""}`}
           ref={canvasRef}
           onDoubleClick={handleCanvasDoubleClick}
+          onPointerDownCapture={startCut}
           onPointerDown={startPan}
           onPointerMove={movePointer}
           onPointerUp={finishPointer}
-          onPointerCancel={finishPointer}
+          onPointerCancel={cancelPointer}
           onWheel={handleWheel}
           onClick={(e) => { if (e.target === e.currentTarget) { setSelectedId(null); setSelectedZoneId(null); setConnectFrom(null); } }}
         >
@@ -1381,7 +1725,7 @@ export default function Home() {
               {activePlan.links.map((link) => {
                 const from = nodeMap.get(link.from); const to = nodeMap.get(link.to);
                 if (!from || !to) return null;
-                return <line key={link.id} x1={from.x + nodeWidth(from) / 2} y1={from.y + nodeHeight(from) / 2} x2={to.x + nodeWidth(to) / 2} y2={to.y + nodeHeight(to) / 2} markerEnd="url(#arrow)" />;
+                return <line key={link.id} className={cutHits.has(link.id) ? "cut" : undefined} x1={from.x + nodeWidth(from) / 2} y1={from.y + nodeHeight(from) / 2} x2={to.x + nodeWidth(to) / 2} y2={to.y + nodeHeight(to) / 2} markerEnd="url(#arrow)" />;
               })}
             </svg>
             {/* Zóny leží nad hranami a pod uzly: výplň je průhledná, ať je
@@ -1451,6 +1795,14 @@ export default function Home() {
                 </div>
               );
             })}
+            {cutPath && cutPath.length > 1 && (
+              <svg className="cut-layer" aria-hidden="true">
+                <polyline
+                  points={cutPath.map((point) => `${point.x},${point.y}`).join(" ")}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            )}
           </div>
           {activePlan.nodes.length === 0 && activePlan.zones.length === 0 && <div className="empty-state"><div>＋</div><h2>Začni první myšlenkou</h2><p>Dvojklikni kamkoliv do plochy.</p></div>}
           <div className="viewport-controls" aria-label="Ovládání plátna">
@@ -1460,7 +1812,7 @@ export default function Home() {
             <i />
             <button className="fit-button" onClick={fitGraph} title="Zobrazit celý graf">⌗ <b>Celý graf</b></button>
           </div>
-          <div className="canvas-help"><kbd>2× klik</kbd> nová myšlenka <i /> <kbd>▭ zóna</kbd> obdélník <i /> <kbd>táhni pozadí</kbd> posun <i /> <kbd>⌫</kbd> smaž <i /> <kbd>Ctrl C/V</kbd> kopíruj/vlož <i /> <kbd>kolečko</kbd> nebo <kbd>+/−</kbd> zoom</div>
+          <div className="canvas-help"><kbd>2× klik</kbd> nová myšlenka <i /> <kbd>▭ zóna</kbd> obdélník <i /> <kbd>táhni pozadí</kbd> posun <i /> <kbd>Alt + táhni</kbd> přeřízni hrany <i /> <kbd>Ctrl Z</kbd> zpět <i /> <kbd>⌫</kbd> smaž <i /> <kbd>Ctrl C/V</kbd> kopíruj/vlož <i /> <kbd>kolečko</kbd> nebo <kbd>+/−</kbd> zoom</div>
         </div>
       </section>
 
