@@ -76,6 +76,9 @@ button { color: inherit; }
 .node-handle { position: absolute; right: -5px; width: 9px; height: 9px; border: 2px solid white; border-radius: 50%; background: var(--node-color); opacity: 0; }
 .node.selected .node-handle { opacity: 1; }
 .node input { width: 100%; border: 0; outline: 0; background: transparent; text-align: center; font: inherit; color: inherit; user-select: text; }
+/* Dlouhé slovo bez mezer (typicky URL) se zalomí uvnitř uzlu, místo aby
+   přeteklo mimo bílý box. `anywhere` funguje i tam, kde `break-word` nestačí. */
+.node-text { overflow-wrap: anywhere; min-width: 0; }
 
 /* ------------------------------------------------------------------- zony */
 

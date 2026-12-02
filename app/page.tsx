@@ -89,12 +89,55 @@ function metricsOf(node: Node): TierMetrics {
 }
 
 /**
- * Šířka a výška uzlu podle tieru. Výška je minimální — uzel s dlouhým textem
- * je vyšší, a to bylo pravdou i před tify. Linky a členství v zóně pracují
- * s minimem, jinak by to vyžadovalo měřit layout při každém pohybu myši.
+ * Šířka uzlu je minimálně šířka tieru, ale dlouhé slovo bez mezer (typicky
+ * odkaz) uzel roztáhne, aby se vešlo na jeden řádek. Strop drží rozumné
+ * rozměry: co se do něj nevejde, zalomí `.node-text` přes `overflow-wrap`.
+ *
+ * Měření canvasem místo DOM je záměr: `nodeWidth()` se volá i pro geometrii
+ * linek a zón, takže musí být synchronní a levné. Cache drží výsledek podle
+ * textu a tieru, takže se při každém renderu neměří znovu.
  */
+const NODE_MAX_WIDTH = 900;
+const NODE_MAX_WIDTH_FACTOR = 4;
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+const nodeWidthCache = new Map<string, number>();
+
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (measureCtx === undefined) {
+    measureCtx = typeof document === "undefined" ? null : document.createElement("canvas").getContext("2d");
+  }
+  return measureCtx;
+}
+
+function longestWordWidth(text: string, metrics: TierMetrics): number {
+  const ctx = getMeasureCtx();
+  if (!ctx) return 0;
+
+  ctx.font = `${metrics.fontWeight} ${metrics.fontSize}px Arial, Helvetica, sans-serif`;
+  let longest = 0;
+  for (const word of text.split(/\s+/)) {
+    if (!word) continue;
+    const width = ctx.measureText(word).width;
+    if (width > longest) longest = width;
+  }
+  return longest;
+}
+
 function nodeWidth(node: Node): number {
-  return metricsOf(node).width;
+  const tier = normalizeTier(node.tier);
+  const metrics = tierMetrics(tier);
+  const key = `${tier}|${node.text}`;
+  const cached = nodeWidthCache.get(key);
+  if (cached !== undefined) return cached;
+
+  // + padding a border, protože `box-sizing: border-box`; + malá rezerva na
+  // rozdíl mezi měřením canvasu a skutečným layoutem textu.
+  const needed = Math.ceil(longestWordWidth(node.text, metrics)) + metrics.padX * 2 + metrics.border * 2 + 8;
+  const maxWidth = Math.max(480, Math.min(NODE_MAX_WIDTH, metrics.width * NODE_MAX_WIDTH_FACTOR));
+  const width = Math.min(Math.max(metrics.width, needed), maxWidth);
+  nodeWidthCache.set(key, width);
+  return width;
 }
 
 function nodeHeight(node: Node): number {
@@ -1387,7 +1430,7 @@ export default function Home() {
                   style={{
                     left: node.x,
                     top: node.y,
-                    width: size.width,
+                    width: nodeWidth(node),
                     "--node-color": node.color,
                     "--node-size": `${size.fontSize}px`,
                     "--node-weight": size.fontWeight,
@@ -1403,7 +1446,7 @@ export default function Home() {
                   <span className="node-dot" />
                   {editingId === node.id ? (
                     <input autoFocus value={node.text} onChange={(e) => updatePlan((plan) => ({ ...plan, nodes: plan.nodes.map((item) => item.id === node.id ? { ...item, text: e.target.value } : item) }))} onBlur={() => setEditingId(null)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === "Escape") setEditingId(null); }} />
-                  ) : <span>{node.text}</span>}
+                  ) : <span className="node-text">{node.text}</span>}
                   <span className="node-handle" />
                 </div>
               );
